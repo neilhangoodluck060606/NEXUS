@@ -427,7 +427,7 @@ function render(){
   const nav=NAV.map(n=>`<div class="nav-item ${state.route===n.id?"active":""}" data-act="nav" data-route="${n.id}">
     ${icon(n.ic)}<span>${n.label}<span class="ni-en">${n.en}</span></span></div>`).join("");
   const meU=curU();
-  const meChip=`<button class="uchip" style="background:var(--ink)" data-act="set-password" title="当前登录：${esc(meU.name)}（${esc((meU.py||"").toUpperCase())}）· 点击修改密码"></button>`;
+  const meChip=`<button class="uchip" style="background:var(--gold)" data-act="set-password" title="当前登录：${esc(meU.name)}（${esc((meU.py||"").toUpperCase())}）· 点击修改密码">${esc(meU.name)}</button>`;
   document.getElementById("app").innerHTML=`
     ${state.sidebarOpen?'<div class="scrim" data-act="closebar"></div>':""}
     <aside class="sidebar ${state.sidebarOpen?"open":""}">
