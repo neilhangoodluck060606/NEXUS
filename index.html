@@ -233,8 +233,14 @@ tr:hover .rv-fab{opacity:1}
 <div id="app"></div>
 <div id="modal-root"></div>
 <div id="toast-root" class="toast-wrap"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 "use strict";
+
+/* ============ Supabase 云端 ============ */
+const SB_URL="https://maoghqeggyqiaxzwyacp.supabase.co";
+const SB_KEY="sb_publishable_amdy2gU54XD4icHrXRZntQ_Xso9PxXh";
+const sb=window.supabase?window.supabase.createClient(SB_URL,SB_KEY):null;
 
 /* ============ 常量 ============ */
 const USERS=[
@@ -278,31 +284,54 @@ const SW={
 const swFlat=[].concat(...Object.keys(SW).map(l1=>SW[l1].map(l2=>l1+"·"+l2)));
 
 /* ============ 状态与存储 ============ */
-const KEY="nexus_v3";
 let DB=null;
 const state={me:"u3",route:"position",sidebarOpen:false};
+let realtimeChannel=null;
 
-function loadDB(){ try{const r=localStorage.getItem(KEY); DB=r?JSON.parse(r):seed(); if(!DB.signals)DB=seed();}catch(e){DB=seed();}
-  DB.users.forEach(u=>{const s=USERS.find(x=>x.id===u.id); if(s){u.name=s.name;u.color=s.color;u.py=s.py;u.admin=!!s.admin;}
-    if(u.password===undefined||u.password==="")u.password=DEFAULT_PW;});
-  (DB.stocks||[]).forEach(s=>{ if(!s.opinions)s.opinions={};
-    if(!Object.keys(s.opinions).length && SEED_STOCK_OPINIONS[s.id]) s.opinions=JSON.parse(JSON.stringify(SEED_STOCK_OPINIONS[s.id])); });
-  Object.keys(DB.positions||{}).forEach(k=>{const p=DB.positions[k];if(p&&!p.createdAt)p.createdAt=p.updatedAt||"";});
-  (DB.calls||[]).forEach(c=>{ if(!c.review)c.review={status:"pending",note:c.reviewNote||"",at:c.closeDate||""}; });
-  /* 方向复盘旧数据迁移：全局键 → 按人独立键 uid|方向名 */
-  const dr=DB.dirReviews||{}; Object.keys(dr).forEach(k=>{ if(k.indexOf("|")===-1){
-    DB.users.forEach(u2=>{(((DB.positions||{})[u2.id]||{}).directions||[]).forEach(d=>{ if(d.name===k&&!dr[u2.id+"|"+k])dr[u2.id+"|"+k]=JSON.parse(JSON.stringify(dr[k])); });});
-    delete dr[k]; }}); DB.dirReviews=dr;
-  saveDB(); }
-let _warned=false;
-function saveDB(){ try{localStorage.setItem(KEY,JSON.stringify(DB));}catch(e){ if(!_warned){_warned=true;toast("当前环境不保存进度，改动仅本次有效（可用导出 JSON 备份）","warn");} } }
-function resetDB(){ const pw={}; (DB&&DB.users||[]).forEach(u=>{pw[u.id]=u.password;});
-  DB=seed(); DB.users.forEach(u=>{ if(pw[u.id])u.password=pw[u.id]; }); /* 重置数据但保留各自密码 */
-  saveDB(); toast("已重置为演示数据（密码不变）","ok"); render(); }
-/* 管理员专用：清空全部业务内容（保留账号密码），正式启用前从零开始 */
-function clearAllData(){
-  DB.signals=[]; DB.stocks=[]; DB.calls=[]; DB.weeklyReviews=[]; DB.dirReviews={}; DB.positions={};
-  saveDB(); toast("已清空全部内容，可以开始填写真实数据","ok"); render(); }
+/* ---- 云端读写辅助（单实体 upsert / delete，只碰自己的行，RLS 会二次强制） ---- */
+function ownerOf(o){return o.userId||o.author;}
+function stripOp(o){const d=Object.assign({},o);delete d.opinions;return d;}
+function sbUpsertItem(kind,o){return sb.from('items').upsert({id:o.id,kind:kind,owner:ownerOf(o),data:stripOp(o)});}
+function sbUpsertRaw(kind,id,owner,data){return sb.from('items').upsert({id:id,kind:kind,owner:owner,data:data});}
+function sbDeleteItem(id){return sb.from('items').delete().eq('id',id);}
+function sbUpsertOpinion(itemId,author,op){return sb.from('opinions').upsert({item_id:itemId,author:author,stance:op.stance,note:op.note||''});}
+function sbDeleteOpinion(itemId,author){return sb.from('opinions').delete().eq('item_id',itemId).eq('author',author);}
+function cloud(p){Promise.resolve(p).then(r=>{if(r&&r.error)throw r.error;}).catch(e=>{toast("云端保存失败："+(e.message||e),"warn");reloadRender();});}
+
+async function loadDB(){
+  const [p,i,o]=await Promise.all([
+    sb.from('profiles').select('*'), sb.from('items').select('*'), sb.from('opinions').select('*')]);
+  const err=p.error||i.error||o.error; if(err){toast("加载失败："+err.message,"warn");}
+  const ord={u1:0,u2:1,u3:2,u4:3};
+  DB={users:[],signals:[],stocks:[],calls:[],positions:{},dirReviews:{},weeklyReviews:[]};
+  DB.users=(p.data||[]).map(x=>({id:x.uid,name:x.name,py:x.py,admin:x.is_admin})).sort((a,b)=>ord[a.id]-ord[b.id]);
+  const opBy={}; (o.data||[]).forEach(r=>{(opBy[r.item_id]=opBy[r.item_id]||{})[r.author]={stance:r.stance,note:r.note,at:(r.updated_at||'').slice(0,10)};});
+  (i.data||[]).forEach(r=>{const d=Object.assign({},r.data);d.id=r.id;d.userId=r.owner;
+    if(r.kind==='signal')DB.signals.push(d);
+    else if(r.kind==='stock'){d.opinions=opBy[r.id]||{};DB.stocks.push(d);}
+    else if(r.kind==='call'){d.opinions=opBy[r.id]||{};DB.calls.push(d);}
+    else if(r.kind==='position')DB.positions[r.owner]=d;
+    else if(r.kind==='weekly')DB.weeklyReviews.push(d);
+    else if(r.kind==='dirreview')DB.dirReviews[r.id]=r.data;});
+}
+function saveDB(){} /* 云端版：写操作在各处显式 upsert，此处保留空实现以兼容旧调用 */
+async function reloadRender(){await loadDB();render();}
+
+/* 管理员：重置为示例数据（播到云库，示例不含成员意见以避开权限） */
+async function resetDB(){ const s=seed(); const rows=[];
+  s.signals.forEach(x=>rows.push({id:x.id,kind:'signal',owner:x.userId,data:stripOp(x)}));
+  s.stocks.forEach(x=>rows.push({id:x.id,kind:'stock',owner:x.userId,data:stripOp(x)}));
+  s.calls.forEach(x=>rows.push({id:x.id,kind:'call',owner:x.userId,data:stripOp(x)}));
+  Object.keys(s.positions).forEach(u=>rows.push({id:'pos_'+u,kind:'position',owner:u,data:s.positions[u]}));
+  Object.keys(s.dirReviews).forEach(k=>rows.push({id:k,kind:'dirreview',owner:String(k).split('|')[0],data:s.dirReviews[k]}));
+  s.weeklyReviews.forEach(x=>rows.push({id:x.id,kind:'weekly',owner:x.author,data:stripOp(x)}));
+  let r=await sb.from('items').delete().neq('id','__none__'); if(r.error){toast("重置失败："+r.error.message,"warn");return;}
+  r=await sb.from('items').upsert(rows); if(r.error){toast("重置失败："+r.error.message,"warn");return;}
+  await reloadRender(); toast("已重置为示例数据","ok"); }
+/* 管理员：清空全部业务内容 */
+async function clearAllData(){ const r=await sb.from('items').delete().neq('id','__none__');
+  if(r.error){toast("清空失败："+r.error.message,"warn");return;}
+  await reloadRender(); toast("已清空全部内容，可以开始填写真实数据","ok"); }
 
 /* 日期 / 本周五 */
 function pad(n){return String(n).padStart(2,"0");}
@@ -405,7 +434,7 @@ function render(){
       <div class="brand"><div class="brand-logo"><div class="brand-mark">N</div><div class="brand-name">NEXUS</div></div>
         <div class="brand-tag">From Signals to Positions.</div></div>
       <nav class="nav"><div class="nav-group">决策工作台</div>${nav}</nav>
-      <div class="nav-foot"><span class="foot-link" data-act="set-password">账号密码</span>${curU().admin?'<div style="margin-top:4px"><span class="foot-link" data-act="export">导出</span> · <span class="foot-link" data-act="import">导入</span> · <span class="foot-link" data-act="reset">重置</span> · <span class="foot-link" data-act="clear-all" style="color:var(--neg)">清空</span></div>':''}</div>
+      <div class="nav-foot"><span class="foot-link" data-act="set-password">账号密码</span>${curU().admin?'<div style="margin-top:4px"><span class="foot-link" data-act="export">导出备份</span> · <span class="foot-link" data-act="reset">重置示例</span> · <span class="foot-link" data-act="clear-all" style="color:var(--neg)">清空</span></div>':''}</div>
       <div class="side-resizer" title="拖动调整侧栏宽度 · 双击复原"></div>
     </aside>
     <div class="main">
@@ -414,9 +443,8 @@ function render(){
         <div class="tb-title-wrap topbar-title">${TITLE[state.route]||"NEXUS"}</div>
         <div class="topbar-spacer"></div>
         <div class="wk"><b>${today()}</b></div>
-        <input class="login-inp" id="login-acc" placeholder="账号" autocomplete="off">
-        <input class="login-inp" id="login-pw" type="password" placeholder="密码" autocomplete="new-password">
         <div class="userswitch">${meChip}</div>
+        <button class="tbtn" data-act="logout">退出</button>
       </div>
       <div class="content" id="content"></div>
     </div>`;
@@ -763,7 +791,7 @@ function openForm(o){
   modalOnSave=o.onSave; modalFields=o.fields;
 }
 function collectForm(){const out={};document.querySelectorAll("#modal-root [data-key]").forEach(el=>{const k=el.dataset.key,t=el.dataset.type;let v=el.value;if(t==="number")v=(v===""?"":Number(v));out[k]=v;});return out;}
-function commit(msg){saveDB();closeModal();render();if(msg)toast(msg,"ok");}
+function commit(msg,writer){if(writer)cloud(writer());closeModal();render();if(msg)toast(msg,"ok");}
 
 /* 选项 */
 const factOpts=[{v:"fact",label:"事实"},{v:"rumor",label:"传闻"}];
@@ -782,8 +810,8 @@ function signalForm(sig){const e=!!sig;
       {key:"targets",label:"影响哪些个股 / 方向",full:true,ph:"如：赛轮轮胎 · 汽车零部件"},
       {key:"note",label:"补充说明（选填）",type:"textarea",full:true}
     ],data:sig||{},onSave:v=>{
-      if(e){Object.assign(sig,v);sig.updatedAt=today();commit("信号已更新");}
-      else{DB.signals.push({id:uid("sg"),userId:state.me,createdAt:today(),review:{status:"pending",note:"",at:""},...v});commit("信号已记录");}
+      if(e){Object.assign(sig,v);sig.updatedAt=today();commit("信号已更新",()=>sbUpsertItem('signal',sig));}
+      else{const o={id:uid("sg"),userId:state.me,createdAt:today(),review:{status:"pending",note:"",at:""},...v};DB.signals.push(o);commit("信号已记录",()=>sbUpsertItem('signal',o));}
     }});}
 
 /* ---- 个股 ---- */
@@ -796,8 +824,8 @@ function stockForm(stk){const e=!!stk;
       {key:"view",label:"推荐观点",type:"textarea",full:true},
       {key:"risk",label:"可能风险",type:"textarea",full:true}
     ],data:stk||{},onSave:v=>{
-      if(e){Object.assign(stk,v);stk.updatedAt=today();commit("个股已更新");}
-      else{DB.stocks.push({id:uid("st"),userId:state.me,createdAt:today(),review:{status:"pending",note:"",at:""},opinions:{},...v});commit("已加入跟踪");}
+      if(e){Object.assign(stk,v);stk.updatedAt=today();commit("个股已更新",()=>sbUpsertItem('stock',stk));}
+      else{const o={id:uid("st"),userId:state.me,createdAt:today(),review:{status:"pending",note:"",at:""},opinions:{},...v};DB.stocks.push(o);commit("已加入跟踪",()=>sbUpsertItem('stock',o));}
     }});}
 const findOpinionHost=id=>DB.stocks.find(x=>x.id===id)||DB.calls.find(x=>x.id===id);
 function stockLatestForm(id){const s=DB.stocks.find(x=>x.id===id);
@@ -806,7 +834,7 @@ function stockLatestForm(id){const s=DB.stocks.find(x=>x.id===id);
       {key:"latestPrice",label:"最新价",type:"number",step:"0.01",req:true},
       {key:"latestAt",label:"日期",type:"date",default:today()}],
     data:{latestPrice:s.latestPrice,latestAt:s.latestAt||today()},
-    onSave:v=>{if(v.latestPrice==="")return;s.latestPrice=v.latestPrice;s.latestAt=v.latestAt||today();commit("最新价已更新");}});}
+    onSave:v=>{if(v.latestPrice==="")return;s.latestPrice=v.latestPrice;s.latestAt=v.latestAt||today();commit("最新价已更新",()=>sbUpsertItem('stock',s));}});}
 function stockOpinionForm(id){const s=findOpinionHost(id);
   if(s.userId===state.me){toast("成员意见由其他成员填写，推荐人本人不填","warn");return;}
   const ex=(s.opinions||{})[state.me];
@@ -814,7 +842,7 @@ function stockOpinionForm(id){const s=findOpinionHost(id);
     fields:[
       {key:"stance",label:"我的看法",type:"chips",options:[{v:"bull",label:"看好",cls:"pos"},{v:"neutral",label:"观望"},{v:"bear",label:"看空",cls:"neg"}],default:"bull",full:true},
       {key:"note",label:"一句话理由（选填）",type:"textarea",full:true}
-    ],data:ex||{},onSave:v=>{s.opinions=s.opinions||{};s.opinions[state.me]={stance:v.stance,note:v.note,at:today()};commit("意见已记录");}});}
+    ],data:ex||{},onSave:v=>{s.opinions=s.opinions||{};s.opinions[state.me]={stance:v.stance,note:v.note,at:today()};commit("意见已记录",()=>sbUpsertOpinion(s.id,state.me,s.opinions[state.me]));}});}
 
 /* ---- 喊单 ---- */
 function callForm(call){const e=!!call;
@@ -829,7 +857,7 @@ function callForm(call){const e=!!call;
     ],data:call||{},onSave:v=>{
       v.confPct=CONF[v.confLevel]?CONF[v.confLevel].pct:70;
       if(!v.entryDate)v.entryDate=today();
-      if(e){Object.assign(call,v);call.updatedAt=today();commit("喊单已更新");return;}
+      if(e){Object.assign(call,v);call.updatedAt=today();commit("喊单已更新",()=>sbUpsertItem('call',call));return;}
       /* 买卖配对：同一人对同一标的已有反向进行中喊单 → 本次视为平仓，结果进已平仓表 */
       const opp=v.action==="buy"?"sell":"buy";
       const codeEq=(a,b)=>a&&b&&String(a).trim()===String(b).trim();
@@ -839,22 +867,23 @@ function callForm(call){const e=!!call;
       if(match){
         match.status="closed"; match.closePrice=v.entryPrice; match.closeDate=v.entryDate;
         if(!match.review||match.review.status==="pending")match.review={status:"pending",note:v.reason||"",at:""};
-        commit("已按 "+v.entryPrice+" 自动平仓「"+match.name+"」，结果见已平仓表"); return;
+        commit("已按 "+v.entryPrice+" 自动平仓「"+match.name+"」，结果见已平仓表",()=>sbUpsertItem('call',match)); return;
       }
-      DB.calls.push({id:uid("cl"),userId:state.me,status:"open",closes:[{date:v.entryDate,price:v.entryPrice}],closePrice:null,closeDate:"",reviewNote:"",review:{status:"pending",note:"",at:""},opinions:{},createdAt:today(),...v});
-      commit("喊单已发起");
+      const o={id:uid("cl"),userId:state.me,status:"open",closes:[{date:v.entryDate,price:v.entryPrice}],closePrice:null,closeDate:"",reviewNote:"",review:{status:"pending",note:"",at:""},opinions:{},createdAt:today(),...v};
+      DB.calls.push(o);
+      commit("喊单已发起",()=>sbUpsertItem('call',o));
     }});}
 function addClosePrice(id){const c=DB.calls.find(x=>x.id===id);
   openForm({title:"记本周五收盘价 · "+c.name,subtitle:"用于动态收益测算",
     fields:[{key:"date",label:"日期（默认本周五）",type:"date",default:thisFriday()},{key:"price",label:"收盘价",type:"number",step:"0.01",req:true}],
-    onSave:v=>{if(v.price==="")return;c.closes=c.closes||[];c.closes.push({date:v.date||thisFriday(),price:v.price});commit("已记录收盘价，收益已更新");}});}
+    onSave:v=>{if(v.price==="")return;c.closes=c.closes||[];c.closes.push({date:v.date||thisFriday(),price:v.price});commit("已记录收盘价，收益已更新",()=>sbUpsertItem('call',c));}});}
 function editClosePrice(id){const c=DB.calls.find(x=>x.id===id);
   openForm({title:"更新卖出价 · "+c.name,subtitle:"按最新成交价更新",
     fields:[
       {key:"closePrice",label:"卖出价",type:"number",step:"0.01",req:true},
       {key:"closeDate",label:"卖出日期",type:"date"}],
     data:{closePrice:c.closePrice,closeDate:c.closeDate},
-    onSave:v=>{if(v.closePrice==="")return;c.closePrice=v.closePrice;if(v.closeDate)c.closeDate=v.closeDate;commit("卖出价已更新");}});}
+    onSave:v=>{if(v.closePrice==="")return;c.closePrice=v.closePrice;if(v.closeDate)c.closeDate=v.closeDate;commit("卖出价已更新",()=>sbUpsertItem('call',c));}});}
 function closeCall(id){const c=DB.calls.find(x=>x.id===id);
   openForm({title:"平仓 / 卖出 · "+c.name,subtitle:"交易完成后做复盘",
     fields:[
@@ -862,7 +891,7 @@ function closeCall(id){const c=DB.calls.find(x=>x.id===id);
       {key:"closeDate",label:"卖出日期",type:"date",default:today()},
       {key:"status",label:"复盘结论",type:"chips",options:[{v:"asExpected",label:"如预期 ✓",cls:"pos"},{v:"deviated",label:"有偏差 ✗",cls:"neg"}],default:"asExpected",full:true},
       {key:"note",label:"详细复盘（看对/看错、原因、教训）",type:"textarea",full:true}],
-    onSave:v=>{if(v.closePrice==="")return;c.status="closed";c.closePrice=v.closePrice;c.closeDate=v.closeDate||today();c.review={status:v.status,note:v.note||"",at:today()};commit("已平仓并记录复盘");}});}
+    onSave:v=>{if(v.closePrice==="")return;c.status="closed";c.closePrice=v.closePrice;c.closeDate=v.closeDate||today();c.review={status:v.status,note:v.note||"",at:today()};commit("已平仓并记录复盘",()=>sbUpsertItem('call',c));}});}
 
 /* ---- 每周五复核（信号/个股通用） ---- */
 function reviewItem(kind,id){const list=kind==="signal"?DB.signals:kind==="call"?DB.calls:DB.stocks;const x=list.find(i=>i.id===id);
@@ -870,19 +899,19 @@ function reviewItem(kind,id){const list=kind==="signal"?DB.signals:kind==="call"
     fields:[
       {key:"status",label:"复核结论",type:"chips",options:[{v:"asExpected",label:"如预期 ✓",cls:"pos"},{v:"deviated",label:"有偏差 ✗",cls:"neg"}],default:"asExpected",full:true},
       {key:"note",label:"原因 / 备注",type:"textarea",full:true}],
-    data:x.review||{},onSave:v=>{x.review={status:v.status,note:v.note,at:today()};commit("已复核");}});}
+    data:x.review||{},onSave:v=>{x.review={status:v.status,note:v.note,at:today()};commit("已复核",()=>sbUpsertItem(kind,x));}});}
 const verdictOpts2=[{v:"asExpected",label:"看对 ✓",cls:"pos"},{v:"deviated",label:"看错 ✗",cls:"neg"}];
 function reviewPosition(uid){const p=DB.positions[uid];if(!p){toast("该成员还没填仓位","warn");return;}
   openForm({title:"仓位复盘 · "+U(uid).name+"（"+(p.pct!=null?p.pct+"%":"—")+"）",subtitle:"这个仓位判断，看对了还是看错了？",
     fields:[{key:"status",label:"复盘结论",type:"chips",options:verdictOpts2,default:"asExpected",full:true},
       {key:"note",label:"原因 / 经验教训",type:"textarea",full:true}],
-    data:p.review||{},onSave:v=>{p.review={status:v.status,note:v.note,at:today()};commit("仓位复盘已记录");}});}
+    data:p.review||{},onSave:v=>{p.review={status:v.status,note:v.note,at:today()};commit("仓位复盘已记录",()=>sbUpsertRaw('position','pos_'+uid,uid,DB.positions[uid]));}});}
 function reviewDirection(key){DB.dirReviews=DB.dirReviews||{};const ex=DB.dirReviews[key];
   const name=String(key).indexOf("|")>-1?String(key).split("|").slice(1).join("|"):key;
   openForm({title:"方向复盘 · "+name,subtitle:"这个方向本周看对了还是看错了？（只复盘自己的）",
     fields:[{key:"status",label:"复盘结论",type:"chips",options:verdictOpts2,default:"asExpected",full:true},
       {key:"note",label:"原因 / 经验教训",type:"textarea",full:true}],
-    data:ex||{},onSave:v=>{DB.dirReviews[key]={status:v.status,note:v.note,at:today()};commit("方向复盘已记录");}});}
+    data:ex||{},onSave:v=>{DB.dirReviews[key]={status:v.status,note:v.note,at:today()};commit("方向复盘已记录",()=>sbUpsertRaw('dirreview',key,String(key).split('|')[0],DB.dirReviews[key]));}});}
 
 /* ---- 仓位及方向 ---- */
 function editPositionForm(){const p=DB.positions[state.me]||{};
@@ -899,7 +928,7 @@ function editPositionForm(){const p=DB.positions[state.me]||{};
       const dirs=[1,2,3].map(i=>({name:v["d"+i+"n"],reason:v["d"+i+"r"]})).filter(x=>x.name);
       const prev=DB.positions[state.me]||{};
       DB.positions[state.me]={...prev,pct:Number(v.pct),marketView:v.marketView,directions:dirs,createdAt:prev.createdAt||today(),updatedAt:today()};
-      commit("仓位与方向已更新");}});}
+      commit("仓位与方向已更新",()=>sbUpsertRaw('position','pos_'+state.me,state.me,DB.positions[state.me]));}});}
 
 /* ---- 周总结 ---- */
 function weeklyForm(w){const e=!!w;
@@ -908,8 +937,8 @@ function weeklyForm(w){const e=!!w;
       {key:"weekOf",label:"周期",ph:"如 2026-07-14 ~ 07-18",default:e?"":weekAgo()+" ~ "+thisFriday()},
       {key:"summary",label:"本周经验教训总结",type:"textarea",full:true,req:true,rows:8,default:e?"":weeklyDraft(),ph:"看对了什么、看错了什么、什么原因、下周核心问题"}],
     data:w||{},onSave:v=>{
-      if(e){Object.assign(w,v);w.updatedAt=today();commit("周总结已更新");}
-      else{DB.weeklyReviews.push({id:uid("wr"),author:state.me,createdAt:today(),...v});commit("周总结已保存");}
+      if(e){Object.assign(w,v);w.updatedAt=today();commit("周总结已更新",()=>sbUpsertItem('weekly',w));}
+      else{const o={id:uid("wr"),author:state.me,createdAt:today(),...v};DB.weeklyReviews.push(o);commit("周总结已保存",()=>sbUpsertItem('weekly',o));}
     }});}
 
 /* ============ 导入 / 导出 ============ */
@@ -924,34 +953,60 @@ function importJSON(){const i=document.createElement("input");i.type="file";i.ac
       (d.users||[]).forEach(u=>{ if(pw[u.id])u.password=pw[u.id]; });
       DB=d;saveDB();loadDB();state.route="position";render();toast("已导入","ok");}catch(err){toast("导入失败："+err.message,"warn");}};r.readAsText(f);};i.click();}
 
-/* ============ 账号密码（轻量身份门） ============ */
-function tryLogin(){
+/* ============ 登录 / 账号密码（Supabase 真实登录，前端只输姓氏+密码） ============ */
+const PY_MAP={"孔":"kong","王":"wang","曹":"cao","陈":"chen"};
+function renderLogin(){
+  document.getElementById("app").innerHTML=`
+   <div style="min-height:100vh;display:grid;place-items:center;background:var(--bg);padding:20px">
+     <div class="card" style="width:340px;max-width:100%;padding:30px 26px;text-align:center">
+       <div class="brand-logo" style="justify-content:center"><div class="brand-mark">N</div><div class="brand-name">NEXUS</div></div>
+       <div class="brand-tag" style="margin:8px 0 22px">From Signals to Positions.</div>
+       <input id="login-acc" placeholder="账号（拼音，如 CAO）" autocomplete="username" style="width:100%;height:40px;border:1px solid var(--line-strong);border-radius:8px;padding:0 12px;margin-bottom:10px;font-size:14px;outline:none">
+       <input id="login-pw" type="password" placeholder="密码" autocomplete="current-password" style="width:100%;height:40px;border:1px solid var(--line-strong);border-radius:8px;padding:0 12px;margin-bottom:18px;font-size:14px;outline:none">
+       <button class="btn accent" data-act="login" style="width:100%;height:40px;justify-content:center">登录</button>
+       <div class="muted xsmall" style="margin-top:16px">账号 = 姓氏拼音（KONG/WANG/CAO/CHEN）· 初始密码 12345</div>
+     </div>
+   </div>`;
+  const el=document.getElementById("login-acc"); if(el)el.focus();
+}
+async function tryLogin(){
   const acc=((document.getElementById("login-acc")||{}).value||"").trim();
   const pw=(document.getElementById("login-pw")||{}).value||"";
-  if(!acc){toast("请输入账号（姓氏，如：孔）","warn");return;}
-  const a=acc.toLowerCase();
-  const u=DB.users.find(x=>x.name===acc||x.id===a||(x.py&&x.py===a));
-  if(!u){toast("没有这个账号（试试拼音，如 CAO）","warn");return;}
-  if(u.password&&pw!==u.password){toast("密码不对","warn");return;}
-  state.me=u.id; render();
-  if(u.password===DEFAULT_PW){toast("已登录 "+u.name+" · 请把初始密码改成自己的","warn");passwordForm();}
-  else toast("已登录为 "+u.name,"ok");
+  if(!acc){toast("请输入账号（姓氏拼音，如 CAO）","warn");return;}
+  let a=acc.toLowerCase(); if(PY_MAP[acc])a=PY_MAP[acc];
+  const {error}=await sb.auth.signInWithPassword({email:a+"@nexus.app",password:pw});
+  if(error){toast("账号或密码不对","warn");return;}
+  await afterLogin(); toast("已登录","ok");
 }
-function switchUser(id){ if(id===state.me)return; const u=U(id);
-  if(u.password){ openForm({title:"切换为 "+u.name,subtitle:"该成员已设密码，请输入",
-    fields:[{key:"pw",label:"密码",type:"password",req:true,full:true}],saveLabel:"进入",
-    onSave:v=>{ if(v.pw===u.password){state.me=id;closeModal();render();toast("已切换为 "+u.name,"ok");}
-      else toast("密码不对","warn"); }});}
-  else { state.me=id; render(); toast("已切换为 "+u.name); } }
-function passwordForm(){ const u=curU(); const has=!!u.password;
-  openForm({title:"账号密码 · "+u.name+"（"+(u.py||"").toUpperCase()+"）",subtitle:"账号："+(u.py||u.name).toUpperCase()+" · 初始密码 12345，建议改成自己的（存于本机）",
-    fields:[].concat(has?[{key:"old",label:"原密码",type:"password",req:true,full:true}]:[],
-      [{key:"pw",label:"新密码",type:"password",req:true,full:true},
-       {key:"pw2",label:"再输一遍",type:"password",req:true,full:true}]),
-    onSave:v=>{ if(has&&v.old!==u.password){toast("原密码不对","warn");return;}
-      if(!v.pw){toast("密码不能为空","warn");return;}
+async function afterLogin(){
+  const {data}=await sb.auth.getUser(); const user=data&&data.user;
+  let me="u3"; if(user){const pr=await sb.from('profiles').select('uid').eq('id',user.id).single(); if(pr.data)me=pr.data.uid;}
+  state.me=me; await loadDB(); subscribeRealtime(); render();
+}
+function passwordForm(){ const u=curU();
+  openForm({title:"修改密码 · "+u.name+"（"+(u.py||"").toUpperCase()+"）",subtitle:"账号："+(u.py||"").toUpperCase()+" · 初始密码 12345，建议改成自己的",
+    fields:[{key:"pw",label:"新密码",type:"password",req:true,full:true},{key:"pw2",label:"再输一遍",type:"password",req:true,full:true}],
+    onSave:async v=>{ if(!v.pw){toast("密码不能为空","warn");return;}
       if(v.pw!==v.pw2){toast("两次输入不一致","warn");return;}
-      const du=DB.users.find(x=>x.id===u.id); du.password=v.pw; commit("密码已保存");}});}
+      const {error}=await sb.auth.updateUser({password:v.pw});
+      if(error){toast("修改失败："+error.message,"warn");return;}
+      closeModal(); toast("密码已更新","ok"); }});}
+/* 实时同步：别人改动 → 自动重新拉取渲染（编辑弹窗打开时先不打扰） */
+function subscribeRealtime(){ if(realtimeChannel)return;
+  realtimeChannel=sb.channel('nexus-rt')
+    .on('postgres_changes',{event:'*',schema:'public',table:'items'},onRemote)
+    .on('postgres_changes',{event:'*',schema:'public',table:'opinions'},onRemote)
+    .subscribe();
+}
+let _rtTimer=null;
+function onRemote(){ clearTimeout(_rtTimer); _rtTimer=setTimeout(()=>{ if(!document.getElementById('modal-root').innerHTML)reloadRender(); },400); }
+/* 启动：查会话 → 已登录进 App / 未登录显示登录页 */
+async function boot(){
+  if(!sb){document.getElementById("app").innerHTML='<div style="padding:60px;text-align:center;color:#888">无法连接云端（supabase-js 未加载），请检查网络后刷新页面。</div>';return;}
+  const {data}=await sb.auth.getSession();
+  if(data&&data.session){await afterLogin();}else{renderLogin();}
+  sb.auth.onAuthStateChange((ev)=>{if(ev==='SIGNED_OUT')renderLogin();});
+}
 
 /* ============ 右键行菜单（删除 / 更多操作） ============ */
 let ctxEl=null;
@@ -987,7 +1042,7 @@ document.body.addEventListener("contextmenu",e=>{
   ctxEl.style.top=Math.max(8,Math.min(e.clientY,window.innerHeight-ctxEl.offsetHeight-8))+"px";
 });
 function delRow(list,id,msg){const i=list.findIndex(x=>x.id===id); if(i<0)return;
-  if(!confirm(msg+"（删除后可重新写一条）"))return; list.splice(i,1); saveDB(); render(); toast("已删除，可重新发一条","ok");}
+  if(!confirm(msg+"（删除后可重新写一条）"))return; list.splice(i,1); cloud(sbDeleteItem(id)); render(); toast("已删除，可重新发一条","ok");}
 function handleCtx(act,id){
   switch(act){
     case"del-signal":delRow(DB.signals,id,"确定删除这条信号？");break;
@@ -995,13 +1050,13 @@ function handleCtx(act,id){
     case"del-call":delRow(DB.calls,id,"确定删除这条喊单？");break;
     case"del-weekly":delRow(DB.weeklyReviews,id,"确定删除这条总结？");break;
     case"del-direction":{const parts=String(id).split("|");const p=DB.positions[parts[0]];
-      if(p&&p.directions&&p.directions[+parts[1]]!==undefined&&confirm("确定删除这个方向？（可重新填写）")){p.directions.splice(+parts[1],1);saveDB();render();toast("已删除，可重新填写","ok");}break;}
+      if(p&&p.directions&&p.directions[+parts[1]]!==undefined&&confirm("确定删除这个方向？（可重新填写）")){const nm=p.directions[+parts[1]].name;p.directions.splice(+parts[1],1);cloud(sbUpsertRaw('position','pos_'+parts[0],parts[0],p));cloud(sbDeleteItem(parts[0]+'|'+nm));render();toast("已删除，可重新填写","ok");}break;}
     case"add-close":addClosePrice(id);break;
     case"close-call":closeCall(id);break;
     case"review-call":reviewItem("call",id);break;
     case"stock-opinion":stockOpinionForm(id);break;
     case"del-my-opinion":{const s=findOpinionHost(id);
-      if(s&&(s.opinions||{})[state.me]&&confirm("删除我（"+curU().name+"）对「"+s.name+"」的意见？")){delete s.opinions[state.me];saveDB();render();toast("已删除我的意见","ok");}break;}
+      if(s&&(s.opinions||{})[state.me]&&confirm("删除我（"+curU().name+"）对「"+s.name+"」的意见？")){delete s.opinions[state.me];cloud(sbDeleteOpinion(s.id,state.me));render();toast("已删除我的意见","ok");}break;}
     case"edit-close-price":editClosePrice(id);break;
   }
 }
@@ -1020,8 +1075,9 @@ function onClick(ev){
   switch(a){
     case"nav":navigate(t.dataset.route);break;
     case"go":navigate(t.dataset.route);break;
-    case"me":switchUser(id);break;
     case"set-password":passwordForm();break;
+    case"login":tryLogin();break;
+    case"logout":if(realtimeChannel){sb.removeChannel(realtimeChannel);realtimeChannel=null;}sb.auth.signOut().then(()=>location.reload());break;
     case"togglebar":state.sidebarOpen=!state.sidebarOpen;render();break;
     case"closebar":state.sidebarOpen=false;render();break;
     case"export":exportJSON();break;
@@ -1080,13 +1136,12 @@ document.body.addEventListener("dblclick",e=>{if(!e.target.closest(".side-resize
 /* 申万行业候选（datalist：方向输入框可选可自填） */
 (function(){const dl=document.createElement("datalist");dl.id="swdl";
   dl.innerHTML=swFlat.map(x=>`<option value="${esc(x)}">`).join("");document.body.appendChild(dl);})();
-loadDB();
 applySidebarW();
 document.body.addEventListener("click",onClick);
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeModal();closeCtx();}
   if(e.key==="Enter"&&e.target&&(e.target.id==="login-pw"||e.target.id==="login-acc"))tryLogin();});
 window.addEventListener("scroll",closeCtx,true);
-render();
+boot();
 </script>
 </body>
 </html>
